@@ -41,6 +41,13 @@ MAX_AGE_SLOTS = 2_400               # ~16 minutes; older than that, stale
 MIN_BUY_TRADES = 10
 MIN_BUYERS = 6
 MIN_BUY_SHARE = 0.72                # buy lamports / all lamports so far
+MAX_SINGLE_BUY_SHARE = 0.40         # one whale >40% of buy flow = fragile:
+                                    # its exit alone can drain the curve, so
+                                    # broad-buyer counts alone are not enough
+RESERVE_DRAIN_RATIO = 0.55          # exit if real reserve falls below 55%
+                                    # of entry reserve: liquidity leaving
+                                    # precedes price collapse and makes a
+                                    # later sell fill far worse
 MIN_RISE = 1.25                     # price vs first price we saw
 MAX_RISE = 4.5                      # do not chase a vertical chart
 MIN_RECENT = 1.04                   # price vs ~75 slots ago: still rising
@@ -68,6 +75,7 @@ class Coin:
         "real_reserve", "buy_trades", "sell_trades", "buy_lamports",
         "sell_lamports", "buyers", "last_slot", "last_was_buy",
         "creator_sold", "complete", "history", "entered",
+        "max_buy_lamports",
     )
 
     def __init__(self, mint, slot):
@@ -89,6 +97,7 @@ class Coin:
         self.complete = False
         self.history = deque(maxlen=64)
         self.entered = False
+        self.max_buy_lamports = 0
 
 
 class Bot:
@@ -184,6 +193,8 @@ class Bot:
             if ev.get("is_buy"):
                 c.buy_trades += 1
                 c.buy_lamports += amount
+                if amount > c.max_buy_lamports:
+                    c.max_buy_lamports = amount
                 if len(c.buyers) < 48:
                     c.buyers.add(ev.get("user"))
                 c.last_was_buy = True
@@ -219,10 +230,12 @@ class Bot:
         tokens = int(fill.get("token_amount") or 0)
         if side == "buy" and tokens > 0:
             price = quote / tokens
+            coin = self.coins.get(mint)
             self.positions[mint] = {
                 "entry_price": price,
                 "entry_slot": fill.get("slot", slot),
                 "peak": price,
+                "entry_reserve": coin.real_reserve if coin else 0,
             }
         elif side == "sell":
             self.positions.pop(mint, None)
@@ -245,7 +258,7 @@ class Bot:
                 if tokens <= 0 or cost <= 0:
                     continue
                 pos = {"entry_price": cost / tokens, "entry_slot": slot,
-                       "peak": c.price}
+                       "peak": c.price, "entry_reserve": c.real_reserve}
                 self.positions[mint] = pos
             entry = pos["entry_price"]
             if entry <= 0:
@@ -253,8 +266,13 @@ class Bot:
             ratio = c.price / entry
             peak_ratio = pos["peak"] / entry
             held_slots = slot - pos["entry_slot"]
+            entry_reserve = pos.get("entry_reserve") or 0
+            reserve_drained = (
+                entry_reserve > 0 and c.real_reserve > 0
+                and c.real_reserve < entry_reserve * RESERVE_DRAIN_RATIO)
             reason = (
                 c.complete
+                or reserve_drained
                 or (CREATOR_SELL_EXIT and c.creator_sold)
                 or ratio <= STOP_LOSS
                 or ratio >= TAKE_PROFIT
@@ -291,6 +309,9 @@ class Bot:
             return None
         total = c.buy_lamports + c.sell_lamports
         if total <= 0 or c.buy_lamports / total < MIN_BUY_SHARE:
+            return None
+        if c.buy_lamports > 0 and (
+                c.max_buy_lamports / c.buy_lamports > MAX_SINGLE_BUY_SHARE):
             return None
         if not c.last_was_buy:
             return None
